@@ -1,5 +1,7 @@
-# FSR 4 engine module for MHGU Recomp (Windows x64, MSYS2 UCRT64: clang, make, curl).
-#   make            builds build/fsr4/ : fsr4.dll + AMD's FSR SDK DLLs + licence texts
+# FSR 4 engine module for MHGU Recomp (Windows x64 via MSYS2 UCRT64, or x86-64 Linux: run `git submodule update --init
+# --recursive` first for the ffx-vk-linux submodule on Linux).
+#   make            builds build/fsr4/ : fsr4.dll (Windows) or fsr4.so + libffx_vk_linux.so (Linux), AMD's FSR SDK
+#                   DLLs + licence texts
 #   make install MODULES=<the port's engine_modules folder>    copies it there and adds `fsr4` to enabled.txt
 # AMD's DLLs are not in this repository: they are downloaded from AMD's tagged SDK release and checked against their SHA-256.
 CC       := clang
@@ -8,16 +10,71 @@ VERSION  := 0.1.0
 SDK_URL  := https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v$(SDK_VER)/Kits/FidelityFX
 DL       := build/download
 OUT      := build/fsr4
+FFX_VK_LINUX_DIR   := third_party/ffx-vk-linux
+FFX_VK_LINUX_BUILD := build/ffx-vk-linux
 
-CFLAGS   := -O2 -Wall -Wno-unused-function -Ithird_party/ffx-api -I.
+ifeq ($(OS),Windows_NT)
+PLATFORM := windows
+else
+UNAME_S  := $(shell uname -s 2>/dev/null)
+ifeq ($(UNAME_S),Linux)
+PLATFORM := linux
+else
+$(error unsupported platform '$(UNAME_S)': Windows x64 or x86-64 Linux only)
+endif
+endif
+
+CFLAGS_BASE := -O2 -Wall -Wno-unused-function
+
+ifeq ($(PLATFORM),linux)
+ifeq ($(wildcard $(FFX_VK_LINUX_DIR)/CMakeLists.txt),)
+$(error $(FFX_VK_LINUX_DIR) is empty: run `git submodule update --init --recursive` first)
+endif
+endif
+
+ifeq ($(PLATFORM),windows)
+CFLAGS   := $(CFLAGS_BASE) -Ithird_party/ffx-api -I.
 LDFLAGS  := -shared -fuse-ld=lld -static-libgcc -lversion
+PLATFORM_SRC := platform_win.c
+TARGET   := $(OUT)/fsr4.dll
+PLATFORM_OUT := $(TARGET)
+else
+CFLAGS   := $(CFLAGS_BASE) -fPIC -I$(FFX_VK_LINUX_DIR)/include \
+            -I$(FFX_VK_LINUX_DIR)/third_party/ffx/api/include \
+            -I$(FFX_VK_LINUX_DIR)/third_party/ffx/upscalers/include -I.
+LDFLAGS  := -shared -fPIC -ldl
+PLATFORM_SRC := platform_linux.c
+TARGET   := $(OUT)/fsr4.so
+FFX_VK_LINUX_SOURCES := $(wildcard $(FFX_VK_LINUX_DIR)/src/*.cpp $(FFX_VK_LINUX_DIR)/src/*.h \
+                                   $(FFX_VK_LINUX_DIR)/include/*.h) \
+                        $(FFX_VK_LINUX_DIR)/CMakeLists.txt $(FFX_VK_LINUX_DIR)/tools/gen_vk_thunks.py
+FFX_VK_LINUX_HEADERS := $(shell find $(FFX_VK_LINUX_DIR)/third_party/ffx -type f 2>/dev/null)
+TARGET_DEPS := $(FFX_VK_LINUX_HEADERS)
+PLATFORM_OUT := $(TARGET) $(OUT)/libffx_vk_linux.so $(OUT)/LICENSE-ffx-vk-linux.txt
+endif
 
-all: $(OUT)/fsr4.dll $(OUT)/amd_fidelityfx_loader_vk.dll $(OUT)/amd_fidelityfx_upscaler_vk.dll $(OUT)/AMD-FSR-SDK.txt $(OUT)/LICENSE.txt
+COMMON_OUT := $(OUT)/amd_fidelityfx_loader_vk.dll $(OUT)/amd_fidelityfx_upscaler_vk.dll $(OUT)/AMD-FSR-SDK.txt $(OUT)/LICENSE.txt
+
+all: $(PLATFORM_OUT) $(COMMON_OUT)
 	@echo "built $(OUT)"
 
-$(OUT)/fsr4.dll: fsr4_module.c engine_module_api.h third_party/ffx_vk_portable.h
+$(TARGET): fsr4_module.c platform.h $(PLATFORM_SRC) engine_module_api.h third_party/ffx_vk_portable.h $(TARGET_DEPS)
 	@mkdir -p $(OUT)
-	$(CC) $(CFLAGS) fsr4_module.c $(LDFLAGS) -o $@
+	$(CC) $(CFLAGS) fsr4_module.c $(PLATFORM_SRC) $(LDFLAGS) -o $@
+
+ifeq ($(PLATFORM),linux)
+$(FFX_VK_LINUX_BUILD)/libffx_vk_linux.so: $(FFX_VK_LINUX_SOURCES)
+	cmake -S $(FFX_VK_LINUX_DIR) -B $(FFX_VK_LINUX_BUILD) -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+	cmake --build $(FFX_VK_LINUX_BUILD) --target ffx_vk_linux -j
+
+$(OUT)/libffx_vk_linux.so: $(FFX_VK_LINUX_BUILD)/libffx_vk_linux.so
+	@mkdir -p $(OUT)
+	cp $< $@
+
+$(OUT)/LICENSE-ffx-vk-linux.txt: $(FFX_VK_LINUX_DIR)/LICENSE
+	@mkdir -p $(OUT)
+	cp $< $@
+endif
 
 # FETCH(file, url, sha256)
 define FETCH
