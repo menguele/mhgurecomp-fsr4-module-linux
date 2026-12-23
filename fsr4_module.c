@@ -10,39 +10,50 @@
 //   history. With [Upscaler] FSR = Off nothing is touched at all.
 //
 // AMD's FSR SDK 2.4.0 loader and upscaler DLLs (amd_fidelityfx_loader_vk.dll, amd_fidelityfx_upscaler_vk.dll) sit in this
-// plugin's folder; `make` downloads them (SHA-256 checked) from AMD's tagged release. Windows x64 only.
+// module's folder; `make` downloads them (SHA-256 checked) from AMD's tagged release. On Windows the module loads them
+// directly; on x86-64 Linux the ffx-vk-linux bridge (the third_party/ffx-vk-linux submodule) loads the same Windows DLLs
+// natively, and the module talks to its exported ffx API.
 //
 //   MHGU_FSR_DEBUG=1           FFX debug checking of the inputs (messages in the log)
-//   MHGU_FSR4_LOADER=<path>    another loader DLL (its upscaler DLL is looked up beside it)
+//   MHGU_FSR4_LOADER=<path>    another loader DLL (its upscaler DLL is looked up beside it); on Linux the folder holding
+//                              AMD's DLLs (or a file in it)
 //   MHGU_FSR4_LINEAR=1         (A/B) the colour is not flagged as gamma-encoded
 //   MHGU_FSR4_FAILTEST=<n>     report the n-th upscale as failed, to see the FSR 3.1 fallback
 #define VK_NO_PROTOTYPES
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "engine_module_api.h"
+#include "platform.h"
 
 MHGU_ENGINE_MODULE_EXPORT const uint32_t mhgu_engine_module_api = MHGU_ENGINE_MODULE_API;
 
-#ifndef _WIN64
-#include <vulkan/vulkan.h>
-// Not Windows x64: nothing to patch with, the module declines.
+#if defined(_WIN64) || (defined(__linux__) && defined(__x86_64__))
+#define MHGU_FSR4_SUPPORTED 1
+#else
+// Not Windows x64 or x86-64 Linux: nothing to patch with, the module declines.
 MHGU_ENGINE_MODULE_EXPORT bool mhgu_engine_module_entry(const MhguHost *host, MhguEngineModule *out) {
     (void)out;
-    host->log("[fsr4] this module is Windows x64 only: not loaded\n");
+    host->log("[fsr4] this module is Windows x64 or x86-64 Linux only: not loaded\n");
     return false;
 }
-#else
+#endif
 
-#include <windows.h>
-
+#ifdef MHGU_FSR4_SUPPORTED
 #include <vulkan/vulkan.h>
 
+#ifdef _WIN32
 #include <ffx_api.h>
 #include <ffx_upscale.h>
 #include <vk/ffx_api_vk.h>
+#define MHGU_FSR4_VULKAN_LIBRARY "vulkan-1.dll"
+#else
+#include "ffx_vk_linux.h"  // also includes AMD's ffx_api.h, ffx_upscale.h and vk/ffx_api_vk.h
+#define MHGU_FSR4_VULKAN_LIBRARY "libvulkan.so.1"
+#endif
 
 #include "third_party/ffx_vk_portable.h"
 
@@ -71,14 +82,8 @@ static uint8_t g_saved[14];         // its first bytes, put back when the plugin
 static bool g_patched;
 
 // ================================================================== patching (no disassembly: the original bytes are put back whole)
-static bool write_code(void *where, const void *bytes, size_t n) {
-    DWORD old;
-    if (!VirtualProtect(where, n, PAGE_EXECUTE_READWRITE, &old)) return false;
-    memcpy(where, bytes, n);
-    VirtualProtect(where, n, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), where, n);
-    return true;
-}
+// The 14-byte jump is x86-64 machine code; the platform layer handles making the page writable.
+static bool write_code(void *where, const void *bytes, size_t n) { return platform_write_code(where, bytes, n); }
 
 static void unpatch(void) {
     if (g_patched && write_code((void *)g_target, g_saved, sizeof g_saved)) g_patched = false;
@@ -92,46 +97,6 @@ static bool patch(void *from, void *to) {
     if (!write_code(from, code, sizeof code)) return false;
     g_patched = true;
     return true;
-}
-
-// The import table entries changed, with what they held: undo_iat puts them back (a module that says no must leave nothing).
-static struct { ULONG_PTR *slot; ULONG_PTR orig; } g_iat[2];
-static int g_niat;
-
-static void undo_iat(void) {
-    while (g_niat > 0) {
-        int i = --g_niat;
-        DWORD old;
-        if (VirtualProtect(g_iat[i].slot, sizeof(void *), PAGE_READWRITE, &old)) {
-            *g_iat[i].slot = g_iat[i].orig;
-            VirtualProtect(g_iat[i].slot, sizeof(void *), old, &old);
-        }
-    }
-}
-
-// The entry of `name` imported from `dll` in `mod`'s import table: replaced by `nw`, the old value into *orig.
-static bool iat_hook(HMODULE mod, const char *dll, const char *name, void *nw, void **orig) {
-    BYTE *base = (BYTE *)mod;
-    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew);
-    IMAGE_DATA_DIRECTORY *dd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (!dd->VirtualAddress) return false;
-    for (IMAGE_IMPORT_DESCRIPTOR *d = (IMAGE_IMPORT_DESCRIPTOR *)(base + dd->VirtualAddress); d->Name; d++) {
-        if (_stricmp((const char *)(base + d->Name), dll)) continue;
-        IMAGE_THUNK_DATA *oft = (IMAGE_THUNK_DATA *)(base + (d->OriginalFirstThunk ? d->OriginalFirstThunk : d->FirstThunk));
-        IMAGE_THUNK_DATA *ft = (IMAGE_THUNK_DATA *)(base + d->FirstThunk);
-        for (; oft->u1.AddressOfData; oft++, ft++) {
-            if (IMAGE_SNAP_BY_ORDINAL(oft->u1.Ordinal)) continue;
-            if (strcmp((const char *)((IMAGE_IMPORT_BY_NAME *)(base + oft->u1.AddressOfData))->Name, name)) continue;
-            DWORD old;
-            if (!VirtualProtect(&ft->u1.Function, sizeof(void *), PAGE_READWRITE, &old)) return false;
-            *orig = (void *)ft->u1.Function;
-            if (g_niat < 2) g_iat[g_niat].slot = &ft->u1.Function, g_iat[g_niat++].orig = ft->u1.Function;  // (to put back)
-            ft->u1.Function = (ULONG_PTR)nw;
-            VirtualProtect(&ft->u1.Function, sizeof(void *), old, &old);
-            return true;
-        }
-    }
-    return false;
 }
 
 // ================================================================== the device
@@ -318,7 +283,7 @@ static VkResult VKAPI_CALL hook_create_device(VkPhysicalDevice phys, const VkDev
     return r;
 }
 
-// ================================================================== the loader (AMD's, beside this plugin)
+// ================================================================== the loader (AMD's; directly on Windows, through ffx-vk-linux on Linux)
 static char prov_name[64];
 static ffxReturnCode_t (*f_create)(ffxContext *, ffxCreateContextDescHeader *, const ffxAllocationCallbacks *);
 static ffxReturnCode_t (*f_destroy)(ffxContext *, const ffxAllocationCallbacks *);
@@ -330,41 +295,61 @@ static bool loader_tried, loaded, failed;
 static uint64_t frames;
 static const char *g_dir;
 
-static void file_version(const wchar_t *path, char *out, size_t n) {
-    snprintf(out, n, "?");
-    DWORD z, sz = GetFileVersionInfoSizeW(path, &z);
-    if (!sz) return;
-    void *buf = malloc(sz);
-    VS_FIXEDFILEINFO *fi;
-    UINT l;
-    if (buf && GetFileVersionInfoW(path, 0, sz, buf) && VerQueryValueW(buf, L"\\", (void **)&fi, &l) && fi)
-        snprintf(out, n, "%u.%u.%u.%u", HIWORD(fi->dwFileVersionMS), LOWORD(fi->dwFileVersionMS), HIWORD(fi->dwFileVersionLS),
-                 LOWORD(fi->dwFileVersionLS));
-    free(buf);
-}
-
 static bool init_loader(void) {
-    wchar_t path[MAX_PATH] = {0};
+    PlatformLibrary ld = NULL;
+    char err[256] = {0};
+    PfnFfxQuery query = NULL;
+#ifdef _WIN32
     const char *env = getenv("MHGU_FSR4_LOADER");
-    char file[MAX_PATH + 40];
+    char file[1024];
     if (env) snprintf(file, sizeof file, "%s", env);
     else snprintf(file, sizeof file, "%s/amd_fidelityfx_loader_vk.dll", g_dir);
-    MultiByteToWideChar(CP_ACP, 0, file, -1, path, MAX_PATH);  // (module_dir is in the system's code page, not UTF-8)
-    for (wchar_t *c = path; *c; c++)
-        if (*c == L'/') *c = L'\\';
-    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
-        LOG("[fsr4] %ls not found (the plugin's `make` downloads it): " NO_FSR3 "\n", path);
+    if (!platform_file_exists(file)) {
+        LOG("[fsr4] %s not found (the module's `make` downloads it): " NO_FSR3 "\n", file);
         return false;
     }
-    HMODULE ld = LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
-    if (!ld) { LOG("[fsr4] %ls could not be loaded (error %lu)\n", path, GetLastError()); return false; }
+    if (!platform_library_open(file, &ld, err, sizeof err)) {
+        LOG("[fsr4] %s could not be loaded (%s)\n", file, err);
+        return false;
+    }
     char ver[32];
-    file_version(path, ver, sizeof ver);
-    LOG("[fsr4] loader %ls, file version %s\n", path, ver);
-    PfnFfxQuery query = (PfnFfxQuery)GetProcAddress(ld, "ffxQuery");
-    f_create = (void *)GetProcAddress(ld, "ffxCreateContext");
-    f_destroy = (void *)GetProcAddress(ld, "ffxDestroyContext");
-    f_dispatch = (void *)GetProcAddress(ld, "ffxDispatch");
+    platform_file_version_str(file, ver, sizeof ver);
+    LOG("[fsr4] loader %s, file version %s\n", file, ver);
+    query = (PfnFfxQuery)platform_library_symbol(ld, "ffxQuery");
+    f_create = (void *)platform_library_symbol(ld, "ffxCreateContext");
+    f_destroy = (void *)platform_library_symbol(ld, "ffxDestroyContext");
+    f_dispatch = (void *)platform_library_symbol(ld, "ffxDispatch");
+#else
+    char libpath[1024];
+    snprintf(libpath, sizeof libpath, "%s/libffx_vk_linux.so", g_dir);
+    if (!platform_library_open(libpath, &ld, err, sizeof err)) {
+        char first_err[256];
+        snprintf(first_err, sizeof first_err, "%s", err);
+        if (!platform_library_open("libffx_vk_linux.so", &ld, err, sizeof err)) {
+            LOG("[fsr4] %s could not be loaded (%s): " NO_FSR3 "\n", libpath, first_err);
+            return false;
+        }
+    }
+    char dir[1024];
+    platform_loader_directory(getenv("MHGU_FSR4_LOADER"), g_dir, dir, sizeof dir);
+    typedef int (*FfxvkLoadFn)(const char *);
+    typedef const char *(*FfxvkErrorFn)(void);
+    FfxvkLoadFn load = (FfxvkLoadFn)platform_library_symbol(ld, "ffxvkLoad");
+    FfxvkErrorFn load_error = (FfxvkErrorFn)platform_library_symbol(ld, "ffxvkError");
+    query = (PfnFfxQuery)platform_library_symbol(ld, "ffxQuery");
+    f_create = (void *)platform_library_symbol(ld, "ffxCreateContext");
+    f_destroy = (void *)platform_library_symbol(ld, "ffxDestroyContext");
+    f_dispatch = (void *)platform_library_symbol(ld, "ffxDispatch");
+    if (!load || !load_error || !query || !f_create || !f_destroy || !f_dispatch) {
+        LOG("[fsr4] libffx_vk_linux lacks the ffx-vk-linux exports: " NO_FSR3 "\n");
+        return false;
+    }
+    if (load(dir) != 0) {
+        LOG("[fsr4] AMD's DLLs could not be loaded from %s: %s: " NO_FSR3 "\n", dir, load_error());
+        return false;
+    }
+    LOG("[fsr4] loader %s (ffx-vk-linux), AMD DLLs from %s\n", libpath, dir);
+#endif
     if (!query || !f_create || !f_destroy || !f_dispatch) { LOG("[fsr4] the loader lacks the ffx-api exports\n"); return false; }
     VkDeviceContext dc = {.vkDevice = g_dev, .vkPhysicalDevice = g_phys, .vkDeviceProcAddr = p_gdpa};
     uint64_t n = 16, ids[16] = {0};
@@ -442,13 +427,13 @@ static bool make_context(const FfxVkPortableUpscaleDispatchInfo *d) {
     bd.header.pNext = &uv.header;
     uv.header.pNext = &ov.header;
     cu.header.pNext = &bd.header;
-    ULONGLONG t0 = GetTickCount64();
+    uint64_t t0 = platform_ticks_ms();
     ffxReturnCode_t rc = f_create(&ctx, &cu.header, NULL);
     if (rc != FFX_API_RETURN_OK || !ctx) { ctx = NULL; return fail("the FSR 4 context could not be created", (int)rc); }
     ctx_rw = d->renderSize.width, ctx_rh = d->renderSize.height, ctx_ow = d->outputSize.width, ctx_oh = d->outputSize.height;
     LOG("[fsr4] %s context %ux%u -> %ux%u created in %llu ms (non-linear colour; colour VkFormat %d, depth %d, motion vectors %d, "
-        "reactive %d, output %d)\n", prov_name, ctx_rw, ctx_rh, ctx_ow, ctx_oh, GetTickCount64() - t0, d->color.format,
-        d->depth.format, d->motionVectors.format, d->reactiveMask.image ? d->reactiveMask.format : 0, d->output.format);
+        "reactive %d, output %d)\n", prov_name, ctx_rw, ctx_rh, ctx_ow, ctx_oh, (unsigned long long)(platform_ticks_ms() - t0),
+        d->color.format, d->depth.format, d->motionVectors.format, d->reactiveMask.image ? d->reactiveMask.format : 0, d->output.format);
     return true;
 }
 
@@ -507,7 +492,7 @@ static FfxVkPortableResult hook_record_dispatch(FfxVkPortableUpscaleContext *c, 
 static bool setting_off(const char *key) {
     char v[32];
     if (!g_host->setting(key, v, sizeof v)) return true;
-    return !_stricmp(v, "off") || !_stricmp(v, "0") || !_stricmp(v, "false") || !_stricmp(v, "no");
+    return platform_str_eq_ci(v, "off") || platform_str_eq_ci(v, "0") || platform_str_eq_ci(v, "false") || platform_str_eq_ci(v, "no");
 }
 
 // A clean exit (the renderer is up and the GPU has finished): AMD's context goes.
@@ -522,7 +507,7 @@ static void module_shutdown(void) {
 // Everything the entry changed, put back: a module that says no leaves the port as it was.
 static void undo_all(void) {
     unpatch();
-    undo_iat();
+    platform_undo_imports();
 }
 
 MHGU_ENGINE_MODULE_EXPORT bool mhgu_engine_module_entry(const MhguHost *host, MhguEngineModule *out) {
@@ -535,34 +520,41 @@ MHGU_ENGINE_MODULE_EXPORT bool mhgu_engine_module_entry(const MhguHost *host, Mh
         LOG("[fsr4] [Upscaler] FSR is Off: nothing to do\n");
         return true;  // (loaded, idle: changing FSR to On takes effect at the next start)
     }
-    HMODULE exe = GetModuleHandleW(NULL), vk = LoadLibraryA("vulkan-1.dll");
-    g_target = (RecordFn)(void *)GetProcAddress(exe, "ffxVkPortableUpscaleContextRecordDispatch");
-    p_gipa = vk ? (PFN_vkGetInstanceProcAddr)(void *)GetProcAddress(vk, "vkGetInstanceProcAddr") : NULL;
-    p_gdpa = vk ? (PFN_vkGetDeviceProcAddr)(void *)GetProcAddress(vk, "vkGetDeviceProcAddr") : NULL;
+    char verr[256] = {0};
+    PlatformLibrary vk = platform_open_vulkan(verr, sizeof verr);
+    g_target = (RecordFn)platform_host_symbol("ffxVkPortableUpscaleContextRecordDispatch");
+    p_gipa = vk ? (PFN_vkGetInstanceProcAddr)platform_library_symbol(vk, "vkGetInstanceProcAddr") : NULL;
+    p_gdpa = vk ? (PFN_vkGetDeviceProcAddr)platform_library_symbol(vk, "vkGetDeviceProcAddr") : NULL;
     if (!g_target || !p_gipa || !p_gdpa) {
-        LOG("[fsr4] this build of the port does not have what the module hooks (FSR 3.1's dispatch %p, Vulkan %p): not loaded\n",
-            (void *)g_target, (void *)vk);
+        LOG("[fsr4] this build of the port does not have what the module hooks (FSR 3.1's dispatch %p, Vulkan %p%s%s): not loaded\n",
+            (void *)g_target, (void *)vk, vk ? "" : " (", vk ? "" : verr);
+        return false;
+    }
+    void *real_ci = platform_library_symbol(vk, "vkCreateInstance");
+    void *real_cd = platform_library_symbol(vk, "vkCreateDevice");
+    if (!real_ci || !real_cd) {
+        LOG("[fsr4] %s does not export vkCreateInstance / vkCreateDevice: not loaded\n", MHGU_FSR4_VULKAN_LIBRARY);
         return false;
     }
     void *o1 = NULL, *o2 = NULL;
-    if (!iat_hook(exe, "vulkan-1.dll", "vkCreateInstance", (void *)hook_create_instance, &o1) ||
-        !iat_hook(exe, "vulkan-1.dll", "vkCreateDevice", (void *)hook_create_device, &o2)) {
-        LOG("[fsr4] the port does not import vkCreateInstance / vkCreateDevice from vulkan-1.dll: not loaded\n");
+    if (!platform_patch_import(MHGU_FSR4_VULKAN_LIBRARY, "vkCreateInstance", (void *)hook_create_instance, real_ci, &o1) ||
+        !platform_patch_import(MHGU_FSR4_VULKAN_LIBRARY, "vkCreateDevice", (void *)hook_create_device, real_cd, &o2)) {
+        LOG("[fsr4] the port does not import vkCreateInstance / vkCreateDevice from %s: not loaded\n", MHGU_FSR4_VULKAN_LIBRARY);
         undo_all();  // (one of the two may have been changed)
         return false;
     }
     real_create_instance = (PFN_vkCreateInstance)o1;
     real_create_device = (PFN_vkCreateDevice)o2;
-    p_enum_ext = (PFN_vkEnumerateDeviceExtensionProperties)(void *)GetProcAddress(vk, "vkEnumerateDeviceExtensionProperties");
-    p_features2 = (PFN_vkGetPhysicalDeviceFeatures2)(void *)GetProcAddress(vk, "vkGetPhysicalDeviceFeatures2");
-    if (!p_features2) p_features2 = (PFN_vkGetPhysicalDeviceFeatures2)(void *)GetProcAddress(vk, "vkGetPhysicalDeviceFeatures2KHR");
+    p_enum_ext = (PFN_vkEnumerateDeviceExtensionProperties)platform_library_symbol(vk, "vkEnumerateDeviceExtensionProperties");
+    p_features2 = (PFN_vkGetPhysicalDeviceFeatures2)platform_library_symbol(vk, "vkGetPhysicalDeviceFeatures2");
+    if (!p_features2) p_features2 = (PFN_vkGetPhysicalDeviceFeatures2)platform_library_symbol(vk, "vkGetPhysicalDeviceFeatures2KHR");
     if (!patch((void *)g_target, (void *)hook_record_dispatch)) {
         LOG("[fsr4] the port's code could not be patched: not loaded\n");
-        undo_all();  // (the import table entries go back too)
+        undo_all();  // (the import entries go back too)
         return false;
     }
     LOG("[fsr4] hooks in place (vkCreateInstance, vkCreateDevice, FSR 3.1 dispatch at %p)\n", (void *)g_target);
     return true;
 }
 
-#endif  // _WIN64
+#endif  // MHGU_FSR4_SUPPORTED
