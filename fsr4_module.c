@@ -504,12 +504,21 @@ static bool setting_off(const char *key) {
 }
 
 // A clean exit (the renderer is up and the GPU has finished): AMD's context goes.
+// On Linux, libffx-vk-linux's process-exit destructors have already run when the host calls this: destroying the context
+// would dereference its torn-down TLS state, so let process teardown reclaim it instead (only at exit).
 static void module_shutdown(void) {
+#ifdef _WIN32
     if (ctx && f_destroy) {
         f_destroy(&ctx, NULL);
         ctx = NULL;
         LOG("[fsr4] shutdown: FSR 4 context destroyed after %llu frames\n", (unsigned long long)frames);
     }
+#else
+    if (ctx) {
+        ctx = NULL;
+        LOG("[fsr4] shutdown: FSR 4 context left to process teardown after %llu frames\n", (unsigned long long)frames);
+    }
+#endif
 }
 
 // Everything the entry changed, put back: a module that says no leaves the port as it was.
