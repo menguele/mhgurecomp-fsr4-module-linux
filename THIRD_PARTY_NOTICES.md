@@ -7,6 +7,10 @@
 - `third_party/ffx_vk_portable.h` : the FSR Vulkan portability layer's public header, as used by MHGURecomp. Copyright (c) 2026
   Q2RTX FSR Vulkan contributors; MIT licence, text in `third_party/LICENSE-ffx_vk_portable.txt`. Used only for the layout of the
   FSR 3.1 dispatch structure the module intercepts.
+- `third_party/ffx-vk-linux/` : ffx-vk-linux by DuIslingr (https://github.com/DuIslingr/ffx-vk-linux, commit
+  `e1d5a415ed78dd5db7c6d00258d0acccb424307`), a git submodule (`.gitmodules`), MIT licence, text in
+  `third_party/ffx-vk-linux/LICENSE`. Loads AMD's signed Windows SDK DLLs natively on x86-64 Linux; includes its own copy of the
+  ffx-api headers (MIT, Advanced Micro Devices, Inc.). Built as `libffx_vk_linux.so` by `make` on Linux.
 - `engine_module_api.h` : from MHGURecomp (https://github.com/morerokk/MHGURecomp, `runtime/engine_module_api.h`), MIT licence,
   Copyright (c) 2026 Rokk.
 
