@@ -104,7 +104,7 @@ static bool patch(void *from, void *to) {
 // models differ per GPU (RDNA 4: float8 + cooperative matrix; RDNA 2 / 3: the INT8 models, which want cooperative matrix
 // (RDNA 3) or integer dot products), and AMD's loader / upscaler DLL decides whether this GPU gets FSR 4 at all. The device is
 // created before the loader is asked, so everything the models may use is enabled here; unused ones are harmless.
-static bool have_cm, have_f8, have_dp, have_cd;  // (cd: the INT8 / prepass shaders use ComputeDerivativeGroupLinear)
+static bool have_cm, have_f8, have_dp, have_cd, have_coh;  // (cd: the INT8 / prepass shaders use ComputeDerivativeGroupLinear)
 
 static VkPhysicalDeviceCooperativeMatrixFeaturesKHR en_cm = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
 static VkPhysicalDeviceShaderFloat8FeaturesEXT en_f8 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT};
@@ -112,6 +112,7 @@ static VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR en_dp = {.sType = VK_S
 static VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR en_cd = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR};
 static VkPhysicalDeviceSynchronization2FeaturesKHR en_s2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES};
 static VkPhysicalDeviceSubgroupSizeControlFeaturesEXT en_sg = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES};
+static VkPhysicalDeviceCoherentMemoryFeaturesAMD en_coh = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COHERENT_MEMORY_FEATURES_AMD};
 
 #define MAX_EXT 40
 
@@ -132,13 +133,14 @@ static bool plan_device(VkPhysicalDevice phys, const char **add, uint32_t *n_add
     p_enum_ext(phys, NULL, &ne, ep);
     static const char *const need[] = {VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME};
     bool has[2] = {false, false};
-    have_cm = have_f8 = have_dp = have_cd = false;
+    have_cm = have_f8 = have_dp = have_cd = have_coh = false;
     for (uint32_t j = 0; j < ne; j++) {
         for (int i = 0; i < 2; i++) has[i] |= !strcmp(ep[j].extensionName, need[i]);
         have_cm |= !strcmp(ep[j].extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
         have_f8 |= !strcmp(ep[j].extensionName, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
         have_dp |= !strcmp(ep[j].extensionName, VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME);
         have_cd |= !strcmp(ep[j].extensionName, VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+        have_coh |= !strcmp(ep[j].extensionName, VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME);
     }
     free(ep);
     for (int i = 0; i < 2; i++) {
@@ -153,6 +155,7 @@ static bool plan_device(VkPhysicalDevice phys, const char **add, uint32_t *n_add
     VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR cd = {.sType = en_cd.sType};
     VkPhysicalDeviceSynchronization2FeaturesKHR s2 = {.sType = en_s2.sType};
     VkPhysicalDeviceSubgroupSizeControlFeaturesEXT sg = {.sType = en_sg.sType};
+    VkPhysicalDeviceCoherentMemoryFeaturesAMD coh = {.sType = en_coh.sType};
     void *chain = NULL;
     sg.pNext = chain, chain = &sg;
     s2.pNext = chain, chain = &s2;
@@ -160,13 +163,15 @@ static bool plan_device(VkPhysicalDevice phys, const char **add, uint32_t *n_add
     if (have_f8) f8.pNext = chain, chain = &f8;
     if (have_dp) dp.pNext = chain, chain = &dp;
     if (have_cd) cd.pNext = chain, chain = &cd;
+    if (have_coh) coh.pNext = chain, chain = &coh;
     VkPhysicalDeviceVulkan12Features h12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = chain};
     VkPhysicalDeviceVulkan11Features h11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &h12};
     VkPhysicalDeviceFeatures2 h = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &h11};
     p_features2(phys, &h);
     bool use_cm = have_cm && cm.cooperativeMatrix, use_f8 = have_f8 && f8.shaderFloat8, use_dp = have_dp && dp.shaderIntegerDotProduct;
-    LOG("[fsr4] GPU features: cooperative matrix %d, float8 %d/%d, integer dot product %d, compute derivatives %d\n", use_cm,
-        f8.shaderFloat8, f8.shaderFloat8CooperativeMatrix, use_dp, have_cd && cd.computeDerivativeGroupLinear);
+    bool use_coh = have_coh && coh.deviceCoherentMemory;
+    LOG("[fsr4] GPU features: cooperative matrix %d, float8 %d/%d, integer dot product %d, compute derivatives %d, coherent memory %d\n",
+        use_cm, f8.shaderFloat8, f8.shaderFloat8CooperativeMatrix, use_dp, have_cd && cd.computeDerivativeGroupLinear, use_coh);
     if (!s2.synchronization2 || !sg.subgroupSizeControl || !sg.computeFullSubgroups || !h12.shaderFloat16 || !h12.shaderInt8 ||
         !h12.bufferDeviceAddress || !h12.vulkanMemoryModel || !h.features.shaderInt16 || !h11.storageBuffer16BitAccess) {
         LOG("[fsr4] the GPU lacks a feature FSR 4 needs (synchronization2 %d, subgroup size control %d/%d, fp16 %d, int8 %d, "
@@ -186,11 +191,13 @@ static bool plan_device(VkPhysicalDevice phys, const char **add, uint32_t *n_add
     if (have_f8) add[n++] = VK_EXT_SHADER_FLOAT8_EXTENSION_NAME;
     if (have_dp) add[n++] = VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME;
     if (have_cd) add[n++] = VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME;
+    if (use_coh) add[n++] = VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME;
     *n_add = n;
-    if (use_cm) en_cm.cooperativeMatrix = en_cm.cooperativeMatrixRobustBufferAccess = VK_TRUE;
+    if (use_cm) en_cm.cooperativeMatrix = VK_TRUE, en_cm.cooperativeMatrixRobustBufferAccess = cm.cooperativeMatrixRobustBufferAccess;
     if (use_f8) en_f8.shaderFloat8 = VK_TRUE, en_f8.shaderFloat8CooperativeMatrix = f8.shaderFloat8CooperativeMatrix;
     if (use_dp) en_dp.shaderIntegerDotProduct = VK_TRUE;
     if (have_cd) en_cd.computeDerivativeGroupLinear = cd.computeDerivativeGroupLinear, en_cd.computeDerivativeGroupQuads = cd.computeDerivativeGroupQuads;
+    if (use_coh) en_coh.deviceCoherentMemory = VK_TRUE;
     en_s2.synchronization2 = VK_TRUE;
     en_sg.subgroupSizeControl = en_sg.computeFullSubgroups = VK_TRUE;
     f12->shaderFloat16 = f12->shaderInt8 = f12->bufferDeviceAddress = f12->vulkanMemoryModel = VK_TRUE;
@@ -215,6 +222,7 @@ static bool plan_device(VkPhysicalDevice phys, const char **add, uint32_t *n_add
     if (have_f8) en_f8.pNext = rest, rest = &en_f8;
     if (have_dp) en_dp.pNext = rest, rest = &en_dp;
     if (have_cd) en_cd.pNext = rest, rest = &en_cd;
+    if (use_coh) en_coh.pNext = rest, rest = &en_coh;
     f12->pNext = rest;
     return true;
 }
